@@ -18,12 +18,39 @@ CEpgDBManager::CEpgDBManager()
 	this->loadForeground = false;
 	this->initialLoadDone = false;
 	this->archivePeriodSec = 0;
+#ifdef _WIN32
+	IsVBScriptRegExpUsed();
+#endif
 }
 
 CEpgDBManager::~CEpgDBManager()
 {
 	CancelLoadData();
 }
+
+#ifdef _WIN32
+bool CEpgDBManager::IsVBScriptRegExpUsed()
+{
+#ifdef EPGDB_VBSCRIPT_REGEXP
+	return true;
+#elif defined(EPGDB_STD_WREGEX)
+	return false;
+#else
+	static std::atomic_bool useVBScriptRegExp = false;
+	static std::atomic_bool determined = false;
+	if( determined == false ){
+		void* pv;
+		if( SUCCEEDED(CoCreateInstance(CLSID_RegExp, nullptr, CLSCTX_INPROC_SERVER, IID_IRegExp, &pv)) ){
+			CEpgDBManager::RegExpContainer re;
+			re.vbRegExp.reset((IRegExp*)pv);
+			useVBScriptRegExp = true;
+		}
+		determined = true;
+	}
+	return useVBScriptRegExp;
+#endif
+}
+#endif
 
 void CEpgDBManager::SetArchivePeriod(int periodSec)
 {
@@ -39,7 +66,7 @@ void CEpgDBManager::ReloadEpgData(bool foreground)
 	if( this->loadForeground == false ){
 		this->loadForeground = foreground;
 	}
-	this->loadThread = thread_(LoadThread, this);
+	this->loadThread = std::thread(LoadThread, this);
 }
 
 namespace
@@ -112,7 +139,7 @@ void ReadOldArchiveEventInfo(FILE* fp, const vector<LONGLONG>& index, size_t ind
 		buff.resize(buffSize);
 		if( fread(buff.data(), 1, buffSize, fp) == buffSize ){
 			WORD ver;
-			if( UtilReadVALUE2WithVersion(&ver, &info, buff.data(), buffSize, NULL) == false ){
+			if( UtilReadVALUE2WithVersion(&ver, &info, buff.data(), buffSize, nullptr) == false ){
 				info.eventList.clear();
 			}
 		}
@@ -133,7 +160,7 @@ void CEpgDBManager::LoadThread(CEpgDBManager* sys)
 	}
 #endif
 	CEpgDataCap3Util epgUtil;
-	if( epgUtil.Initialize(FALSE) != NO_ERR ){
+	if( epgUtil.Initialize() == false ){
 		AddDebugLog(L"★EpgDataCap3の初期化に失敗しました。");
 		sys->loadForeground = false;
 		sys->initialLoadDone = true;
@@ -305,8 +332,8 @@ void CEpgDBManager::LoadThread(CEpgDBManager* sys)
 
 	//EPGデータを取得
 	DWORD serviceListSize = 0;
-	SERVICE_INFO* serviceList = NULL;
-	if( epgUtil.GetServiceListEpgDB(&serviceListSize, &serviceList) == FALSE ){
+	SERVICE_INFO* serviceList = nullptr;
+	if( epgUtil.GetServiceListEpgDB(&serviceListSize, &serviceList) == false ){
 		sys->loadForeground = false;
 		sys->initialLoadDone = true;
 		sys->loadStop = true;
@@ -320,24 +347,26 @@ void CEpgDBManager::LoadThread(CEpgDBManager* sys)
 		item.serviceInfo.ONID = info->original_network_id;
 		item.serviceInfo.TSID = info->transport_stream_id;
 		item.serviceInfo.SID = info->service_id;
-		if( info->extInfo != NULL ){
+		if( info->extInfo != nullptr ){
 			item.serviceInfo.service_type = info->extInfo->service_type;
 			item.serviceInfo.partialReceptionFlag = info->extInfo->partialReceptionFlag;
-			if( info->extInfo->service_provider_name != NULL ){
+			if( info->extInfo->service_provider_name != nullptr ){
 				item.serviceInfo.service_provider_name = info->extInfo->service_provider_name;
 			}
-			if( info->extInfo->service_name != NULL ){
+			if( info->extInfo->service_name != nullptr ){
 				item.serviceInfo.service_name = info->extInfo->service_name;
 			}
-			if( info->extInfo->network_name != NULL ){
+			if( info->extInfo->network_name != nullptr ){
 				item.serviceInfo.network_name = info->extInfo->network_name;
 			}
-			if( info->extInfo->ts_name != NULL ){
+			if( info->extInfo->ts_name != nullptr ){
 				item.serviceInfo.ts_name = info->extInfo->ts_name;
 			}
 			item.serviceInfo.remote_control_key_id = info->extInfo->remote_control_key_id;
 		}
-		epgUtil.EnumEpgInfoList(item.serviceInfo.ONID, item.serviceInfo.TSID, item.serviceInfo.SID, EnumEpgInfoListProc, &item);
+		epgUtil.EnumEpgInfoList(item.serviceInfo.ONID, item.serviceInfo.TSID, item.serviceInfo.SID, [&item](DWORD epgInfoListSize, EPG_EVENT_INFO* epgInfoList) {
+			return EnumEpgInfoListProc(epgInfoListSize, epgInfoList, item);
+		});
 	}
 	epgUtil.UnInitialize();
 
@@ -380,7 +409,7 @@ void CEpgDBManager::LoadThread(CEpgDBManager* sys)
 		if( buff.empty() == false ){
 			WORD ver;
 			vector<EPGDB_SERVICE_EVENT_INFO> list;
-			if( UtilReadVALUE2WithVersion(&ver, &list, buff.data(), (DWORD)buff.size(), NULL) ){
+			if( UtilReadVALUE2WithVersion(&ver, &list, buff.data(), (DWORD)buff.size(), nullptr) ){
 				for( size_t i = 0; i < list.size(); i++ ){
 					LONGLONG key = Create64Key(list[i].serviceInfo.ONID, list[i].serviceInfo.TSID, list[i].serviceInfo.SID);
 					arcFromFile[key] = std::move(list[i]);
@@ -411,7 +440,7 @@ void CEpgDBManager::LoadThread(CEpgDBManager* sys)
 				//キャッシュする
 				std::unique_ptr<FILE, fclose_deleter> fp(OpenOldArchive(epgArcPath.c_str(), oldCache.front()[i], UTIL_SECURE_READ));
 				if( fp ){
-					ReadOldArchiveIndex(fp.get(), buff, oldCache[1 + i], NULL);
+					ReadOldArchiveIndex(fp.get(), buff, oldCache[1 + i], nullptr);
 				}
 			}
 		}
@@ -581,31 +610,29 @@ void CEpgDBManager::LoadThread(CEpgDBManager* sys)
 	sys->loadStop = true;
 }
 
-BOOL CALLBACK CEpgDBManager::EnumEpgInfoListProc(DWORD epgInfoListSize, EPG_EVENT_INFO* epgInfoList, void* param)
+bool CEpgDBManager::EnumEpgInfoListProc(DWORD epgInfoListSize, EPG_EVENT_INFO* epgInfoList, EPGDB_SERVICE_EVENT_INFO& item)
 {
-	EPGDB_SERVICE_EVENT_INFO* item = (EPGDB_SERVICE_EVENT_INFO*)param;
-
 	try{
-		if( epgInfoList == NULL ){
-			item->eventList.reserve(epgInfoListSize);
+		if( epgInfoList == nullptr ){
+			item.eventList.reserve(epgInfoListSize);
 		}else{
 			for( DWORD i=0; i<epgInfoListSize; i++ ){
-				item->eventList.emplace_back();
-				ConvertEpgInfo(item->serviceInfo.ONID, item->serviceInfo.TSID, item->serviceInfo.SID, &epgInfoList[i], &item->eventList.back());
-				if( item->eventList.back().hasShortInfo ){
+				item.eventList.emplace_back();
+				ConvertEpgInfo(item.serviceInfo.ONID, item.serviceInfo.TSID, item.serviceInfo.SID, &epgInfoList[i], &item.eventList.back());
+				if( item.eventList.back().hasShortInfo ){
 					//ごく稀にAPR(改行)を含むため
-					Replace(item->eventList.back().shortInfo.event_name, L"\r\n", L"");
+					Replace(item.eventList.back().shortInfo.event_name, L"\r\n", L"");
 				}
 				//実装上は既ソートだが仕様ではないので挿入ソートしておく
-				for( size_t j = item->eventList.size() - 1; j > 0 && item->eventList[j].event_id < item->eventList[j-1].event_id; j-- ){
-					std::swap(item->eventList[j], item->eventList[j-1]);
+				for( size_t j = item.eventList.size() - 1; j > 0 && item.eventList[j].event_id < item.eventList[j-1].event_id; j-- ){
+					std::swap(item.eventList[j], item.eventList[j-1]);
 				}
 			}
 		}
 	}catch( std::bad_alloc& ){
-		return FALSE;
+		return false;
 	}
-	return TRUE;
+	return true;
 }
 
 bool CEpgDBManager::IsLoadingData()
@@ -625,8 +652,8 @@ void CEpgDBManager::CancelLoadData()
 void CEpgDBManager::SearchEpg(const EPGDB_SEARCH_KEY_INFO* keys, size_t keysSize, LONGLONG enumStart, LONGLONG enumEnd, wstring* findKey,
                               const std::function<void(const EPGDB_EVENT_INFO*, wstring*)>& enumProc) const
 {
-#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32)
-	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32) || defined(EPGDB_VBSCRIPT_REGEXP)
+	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 	try
 #endif
 	{
@@ -646,14 +673,14 @@ void CEpgDBManager::SearchEpg(const EPGDB_SEARCH_KEY_INFO* keys, size_t keysSize
 				}
 			}else{
 				//列挙完了
-				enumProc(NULL, findKey);
+				enumProc(nullptr, findKey);
 			}
 		}) == false ){
 			//列挙なしで完了
-			enumProc(NULL, findKey);
+			enumProc(nullptr, findKey);
 		}
 	}
-#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32)
+#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32) || defined(EPGDB_VBSCRIPT_REGEXP)
 	catch(...){
 		CoUninitialize();
 		throw;
@@ -665,8 +692,8 @@ void CEpgDBManager::SearchEpg(const EPGDB_SEARCH_KEY_INFO* keys, size_t keysSize
 void CEpgDBManager::SearchArchiveEpg(const EPGDB_SEARCH_KEY_INFO* keys, size_t keysSize, LONGLONG enumStart, LONGLONG enumEnd, bool deletableBeforeEnumDone,
                                      wstring* findKey, const std::function<void(const EPGDB_EVENT_INFO*, wstring*)>& enumProc) const
 {
-#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32)
-	CoInitializeEx(NULL, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32) || defined(EPGDB_VBSCRIPT_REGEXP)
+	CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 	try
 #endif
 	{
@@ -680,7 +707,7 @@ void CEpgDBManager::SearchArchiveEpg(const EPGDB_SEARCH_KEY_INFO* keys, size_t k
 		}
 		if( ctxsSize == 0 ){
 			//列挙なしで完了
-			enumProc(NULL, findKey);
+			enumProc(nullptr, findKey);
 		}else{
 			EnumArchiveEventInfo(enumServiceKey.data(), enumServiceKey.size(), enumStart, enumEnd, deletableBeforeEnumDone,
 			                     [=, &enumProc, &ctxs](const EPGDB_EVENT_INFO* info, const EPGDB_SERVICE_INFO*) {
@@ -690,12 +717,12 @@ void CEpgDBManager::SearchArchiveEpg(const EPGDB_SEARCH_KEY_INFO* keys, size_t k
 					}
 				}else{
 					//列挙完了
-					enumProc(NULL, findKey);
+					enumProc(nullptr, findKey);
 				}
 			});
 		}
 	}
-#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32)
+#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32) || defined(EPGDB_VBSCRIPT_REGEXP)
 	catch(...){
 		CoUninitialize();
 		throw;
@@ -1011,7 +1038,7 @@ bool CEpgDBManager::IsInDateTime(const vector<EPGDB_SEARCH_DATE_INFO>& dateList,
 	return false;
 }
 
-bool CEpgDBManager::FindKeyword(const vector<pair<wstring, RegExpPtr>>& keyList, const EPGDB_EVENT_INFO& info, wstring& word,
+bool CEpgDBManager::FindKeyword(const vector<pair<wstring, RegExpContainer>>& keyList, const EPGDB_EVENT_INFO& info, wstring& word,
                                 vector<int>& dist, bool caseFlag, bool aimai, bool andFlag, wstring* findKey)
 {
 	for( size_t i = 0; i < keyList.size(); i++ ){
@@ -1045,13 +1072,13 @@ bool CEpgDBManager::FindKeyword(const vector<pair<wstring, RegExpPtr>>& keyList,
 			ConvertSearchText(word);
 		}
 
-		if( keyList[i].second ){
-			//正規表現
-#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32)
+#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32) || defined(EPGDB_VBSCRIPT_REGEXP)
+		if( keyList[i].second.vbRegExp ){
+			//VBScript正規表現
 			OleCharPtr target(SysAllocString(word.c_str()), SysFreeString);
 			if( target ){
 				IDispatch* pMatches;
-				if( SUCCEEDED(keyList[i].second->Execute(target.get(), &pMatches)) ){
+				if( SUCCEEDED(keyList[i].second.vbRegExp->Execute(target.get(), &pMatches)) ){
 					std::unique_ptr<IMatchCollection, decltype(&ComRelease)> matches((IMatchCollection*)pMatches, ComRelease);
 					long count;
 					if( SUCCEEDED(matches->get_Count(&count)) && count > 0 ){
@@ -1078,9 +1105,14 @@ bool CEpgDBManager::FindKeyword(const vector<pair<wstring, RegExpPtr>>& keyList,
 				}else if( andFlag ){
 					return false;
 				}
-#else
-			std::wsmatch m;
-			if( std::regex_search(word, m, *keyList[i].second) ){
+			}
+		}else
+#endif
+#ifndef EPGDB_VBSCRIPT_REGEXP
+		if( keyList[i].second.regExpFlag ){
+			//STL正規表現
+			EpgDBRegex::wsmatch m;
+			if( EpgDBRegex::regex_search(word, m, keyList[i].second.stdRegex) ){
 				if( andFlag == false ){
 					//見つかったので終了
 					return true;
@@ -1089,11 +1121,12 @@ bool CEpgDBManager::FindKeyword(const vector<pair<wstring, RegExpPtr>>& keyList,
 					//最終キーのマッチを記録
 					*findKey = m[0];
 				}
-#endif
 			}else if( andFlag ){
 				return false;
 			}
-		}else{
+		}else
+#endif
+		{
 			//通常
 			if( key.size() > 7 &&
 			    (aimai ? FindLikeKeyword(key, 7, word, dist, caseFlag) :
@@ -1116,7 +1149,7 @@ bool CEpgDBManager::FindKeyword(const vector<pair<wstring, RegExpPtr>>& keyList,
 		//見つかったキーを記録
 		size_t n = findKey->size();
 		for( size_t i = 0; i < keyList.size(); i++ ){
-			if( keyList[i].second == NULL ){
+			if( keyList[i].second.regExpFlag == false ){
 				if( n == 0 && findKey->empty() == false ){
 					*findKey += L' ';
 				}
@@ -1158,13 +1191,9 @@ bool CEpgDBManager::FindLikeKeyword(const wstring& key, size_t keyPos, const wst
 	return false;
 }
 
-void CEpgDBManager::AddKeyword(vector<pair<wstring, RegExpPtr>>& keyList, wstring key, bool caseFlag, bool regExp, bool titleOnly)
+void CEpgDBManager::AddKeyword(vector<pair<wstring, RegExpContainer>>& keyList, wstring key, bool caseFlag, bool regExp, bool titleOnly)
 {
-	keyList.emplace_back(wstring(), RegExpPtr(
-#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32)
-		NULL, ComRelease
-#endif
-		));
+	keyList.emplace_back();
 	if( regExp ){
 		key = (titleOnly ? L"::title:" : L"::event:") + key;
 	}
@@ -1180,29 +1209,37 @@ void CEpgDBManager::AddKeyword(vector<pair<wstring, RegExpPtr>>& keyList, wstrin
 		key.erase(0, 1);
 		//旧い処理では対象を全角空白のまま比較していたため正規表現も全角のケースが多い。特別に置き換える
 		Replace(key, L"　", L" ");
-		//RegExpオブジェクトを構築しておく
-#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32)
-		void* pv;
-		if( SUCCEEDED(CoCreateInstance(CLSID_RegExp, NULL, CLSCTX_INPROC_SERVER, IID_IRegExp, &pv)) ){
-			keyList.back().second.reset((IRegExp*)pv);
-			OleCharPtr pattern(SysAllocString(key.c_str() + 7), SysFreeString);
-			if( pattern &&
-			    SUCCEEDED(keyList.back().second->put_IgnoreCase(caseFlag ? VARIANT_FALSE : VARIANT_TRUE)) &&
-			    SUCCEEDED(keyList.back().second->put_Pattern(pattern.get())) ){
-				keyList.back().first.swap(key);
-				return;
+		//正規表現を構築しておく
+		RegExpContainer& re = keyList.back().second;
+#if !defined(EPGDB_STD_WREGEX) && defined(_WIN32) || defined(EPGDB_VBSCRIPT_REGEXP)
+		if( IsVBScriptRegExpUsed() ){
+			void* pv;
+			if( SUCCEEDED(CoCreateInstance(CLSID_RegExp, nullptr, CLSCTX_INPROC_SERVER, IID_IRegExp, &pv)) ){
+				re.vbRegExp.reset((IRegExp*)pv);
+				OleCharPtr pattern(SysAllocString(key.c_str() + 7), SysFreeString);
+				if( pattern &&
+				    SUCCEEDED(re.vbRegExp->put_IgnoreCase(caseFlag ? VARIANT_FALSE : VARIANT_TRUE)) &&
+				    SUCCEEDED(re.vbRegExp->put_Pattern(pattern.get())) ){
+					keyList.back().first.swap(key);
+					re.regExpFlag = true;
+					return;
+				}
+				re.vbRegExp.reset();
 			}
-			keyList.back().second.reset();
-		}
-#else
-		try{
-			keyList.back().second.reset(new std::wregex(key.c_str() + 7,
-				caseFlag ? std::regex_constants::ECMAScript : std::regex_constants::ECMAScript | std::regex_constants::icase));
-			keyList.back().first.swap(key);
-			return;
-		}catch( std::regex_error& ){
-		}
+		}else
 #endif
+		{
+#ifndef EPGDB_VBSCRIPT_REGEXP
+			try{
+				re.stdRegex.assign(key.c_str() + 7,
+					caseFlag ? EpgDBRegex::regex_constants::ECMAScript : EpgDBRegex::regex_constants::ECMAScript | EpgDBRegex::regex_constants::icase);
+				keyList.back().first.swap(key);
+				re.regExpFlag = true;
+				return;
+			}catch( EpgDBRegex::regex_error& ){
+			}
+#endif
+		}
 		//空(常に不一致)にする
 		key.erase(7);
 	}
@@ -1317,7 +1354,7 @@ bool CEpgDBManager::EnumEventInfoProc(LONGLONG* keys, size_t keysSize, LONGLONG 
 		}
 	}
 	//列挙完了
-	enumProc(NULL, NULL);
+	enumProc(nullptr, nullptr);
 	return true;
 }
 
@@ -1375,7 +1412,7 @@ void CEpgDBManager::EnumArchiveEventInfo(LONGLONG* keys, size_t keysSize, LONGLO
 	}
 	if( EnumEventInfoProc(keys, keysSize, enumStart, enumEnd, enumProc, true) == false ){
 		//列挙完了
-		enumProc(NULL, NULL);
+		enumProc(nullptr, nullptr);
 	}
 }
 

@@ -35,7 +35,7 @@ struct ReservationSink {
 class CEpgTimerSrvMain {
 public:
     CEpgTimerSrvSetting::SETTING setting{};
-    recursive_mutex_ settingLock;
+    std::recursive_mutex settingLock;
     ReservationSink reserveManager;
     CEpgDBManager epgDB;
     Rules<EPG_AUTO_ADD_DATA> epgAutoAdd;
